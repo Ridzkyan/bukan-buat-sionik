@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.py[cod]
+window_dump.xml
+screen*.png
+scraped_quiz.json
+batch_answers.json
+usage_stats.json
