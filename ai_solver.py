@@ -34,6 +34,13 @@ Untuk setiap soal, pilih SATU huruf jawaban yang paling benar (A, B, C, D, atau 
 Kembalikan HANYA JSON valid dengan format persis seperti ini (tanpa penjelasan panjang):
 {"answers": {"1": "A", "2": "B"}}"""
 
+ESSAY_BATCH_SYSTEM_PROMPT = """Kamu adalah asisten akademik untuk menjawab kumpulan soal esai secara ringkas dan tepat.
+Aturan jawaban esai:
+- Jawab singkat, padat, akurat (1 sampai 3 kalimat).
+- Wajib satu baris tanpa baris baru (newline) dan hanya memakai huruf/angka/tanda baca ASCII standar (tanpa markdown atau simbol aneh).
+Kembalikan HANYA JSON valid:
+{"answers": {"1": "jawaban singkat soal 1", "2": "jawaban singkat soal 2"}}"""
+
 
 def _record_usage(provider: str, key: str, model: str, tokens: int = 0, headers: dict | None = None) -> None:
     masked = f"{key[:8]}...{key[-4:]}" if len(key) > 12 else key
@@ -98,7 +105,7 @@ def _parse_json_response(raw: str) -> dict:
     return data
 
 
-def _parse_batch_json(raw: str) -> dict[str, str]:
+def _parse_batch_json(raw: str, single_letter: bool = True) -> dict[str, str]:
     raw = (raw or "").strip()
     if not raw:
         raise ValueError("Respons batch AI kosong")
@@ -112,7 +119,13 @@ def _parse_batch_json(raw: str) -> dict[str, str]:
     answers = data.get("answers", data) if isinstance(data, dict) else {}
     if not isinstance(answers, dict) or not answers:
         raise ValueError("JSON batch tidak berisi map jawaban")
-    return {str(k).strip(): str(v).strip().upper()[:1] for k, v in answers.items() if str(v).strip()}
+    out: dict[str, str] = {}
+    for k, v in answers.items():
+        val = " ".join(str(v).split())
+        if not val:
+            continue
+        out[str(k).strip()] = val.upper()[:1] if single_letter else val
+    return out
 
 
 def _prepare_image(image_path: str) -> Image.Image:
@@ -212,18 +225,20 @@ def solve_with_groq(ui_text: str) -> dict:
     raise RuntimeError(f"Semua Groq API key gagal: {last_err}")
 
 
-def _format_batch_prompt(questions: list[dict]) -> str:
+def _format_batch_prompt(questions: list[dict], include_options: bool = True) -> str:
     blocks = []
     for q in questions:
-        opts = " | ".join(q["options"])
-        blocks.append(f"Soal {q['num']}: {q['text']}\nOpsi: {opts}")
+        if include_options and q.get("options"):
+            opts = " | ".join(q["options"])
+            blocks.append(f"Soal {q['num']}: {q['text']}\nOpsi: {opts}")
+        else:
+            blocks.append(f"Soal {q['num']}: {q['text']}")
     return "\n\n".join(blocks)
 
 
-def solve_batch_groq(questions: list[dict]) -> dict[str, str]:
+def _run_batch_groq(system_prompt: str, prompt_text: str, single_letter: bool) -> dict[str, str]:
     ordered_keys = _next_ordered_keys("GROQ_API_KEYS", is_gemini=False)
     models_to_try = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
-    prompt_text = _format_batch_prompt(questions)
 
     last_err = None
     for idx, key in enumerate(ordered_keys, 1):
@@ -235,13 +250,13 @@ def solve_batch_groq(questions: list[dict]) -> dict[str, str]:
                     key,
                     model_name,
                     messages=[
-                        {"role": "system", "content": BATCH_SYSTEM_PROMPT},
+                        {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt_text},
                     ],
                     temperature=0.1,
                     max_tokens=2048,
                 )
-                return _parse_batch_json(content)
+                return _parse_batch_json(content, single_letter=single_letter)
             except Exception as e:
                 last_err = e
                 msg = str(e).lower()
@@ -253,9 +268,9 @@ def solve_batch_groq(questions: list[dict]) -> dict[str, str]:
     raise RuntimeError(f"Semua Groq API key batch gagal: {last_err}")
 
 
-def solve_batch_gemini(questions: list[dict]) -> dict[str, str]:
+def _run_batch_gemini(system_prompt: str, prompt_text: str, single_letter: bool) -> dict[str, str]:
     ordered_keys = _next_ordered_keys("GEMINI_API_KEYS", is_gemini=True)
-    prompt_text = f"{BATCH_SYSTEM_PROMPT}\n\n{_format_batch_prompt(questions)}"
+    full_prompt = f"{system_prompt}\n\n{prompt_text}"
 
     last_err = None
     for idx, key in enumerate(ordered_keys, 1):
@@ -263,12 +278,28 @@ def solve_batch_gemini(questions: list[dict]) -> dict[str, str]:
             client = genai.Client(api_key=key)
             resp = client.models.generate_content(
                 model="gemini-3.5-flash-lite",
-                contents=[prompt_text],
+                contents=[full_prompt],
             )
             tokens = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0)
             _record_usage("gemini", key, "gemini-3.5-flash-lite", tokens=tokens)
-            return _parse_batch_json(resp.text)
+            return _parse_batch_json(resp.text, single_letter=single_letter)
         except Exception as e:
             last_err = e
             print(f"[Batch Gemini key #{idx} gagal/limit: {e}]")
     raise RuntimeError(f"Semua Gemini API key batch gagal: {last_err}")
+
+
+def solve_batch_groq(questions: list[dict]) -> dict[str, str]:
+    return _run_batch_groq(BATCH_SYSTEM_PROMPT, _format_batch_prompt(questions, True), single_letter=True)
+
+
+def solve_batch_gemini(questions: list[dict]) -> dict[str, str]:
+    return _run_batch_gemini(BATCH_SYSTEM_PROMPT, _format_batch_prompt(questions, True), single_letter=True)
+
+
+def solve_essay_batch_groq(questions: list[dict]) -> dict[str, str]:
+    return _run_batch_groq(ESSAY_BATCH_SYSTEM_PROMPT, _format_batch_prompt(questions, False), single_letter=False)
+
+
+def solve_essay_batch_gemini(questions: list[dict]) -> dict[str, str]:
+    return _run_batch_gemini(ESSAY_BATCH_SYSTEM_PROMPT, _format_batch_prompt(questions, False), single_letter=False)

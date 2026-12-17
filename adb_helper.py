@@ -1,7 +1,9 @@
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -129,12 +131,14 @@ def dump_ui_elements(target: str) -> list[dict]:
             and (y2 - y1) >= 80
             and 300 <= y1 <= 2050
         )
-        if label or is_image:
+        is_input = "edittext" in cls.lower() or node.attrib.get("editable") == "true"
+        if label or is_image or is_input:
             elements.append({
                 "index": len(elements),
-                "label": label or "[GAMBAR]",
+                "label": label or ("[INPUT]" if is_input else "[GAMBAR]"),
                 "is_image": is_image,
-                "clickable": clickable,
+                "is_input": is_input,
+                "clickable": clickable or is_input,
                 "class": cls,
                 "package": pkg,
                 "center": (cx, cy),
@@ -163,6 +167,28 @@ def scroll_up(target: str) -> None:
     swipe(target, 540, 800, 540, 1850, 400)
 
 
+def _to_adb_ascii(text: str) -> str:
+    replacements = {
+        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+        "\u2013": "-", "\u2014": "-", "\u2026": "...",
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    return " ".join(text.split())
+
+
 def input_text(target: str, text: str) -> None:
-    safe = text.replace(" ", "%s").replace('"', '\\"')
-    run_adb(["shell", "input", "text", safe], target=target, timeout=15)
+    clean = _to_adb_ascii(text)
+    if not clean:
+        return
+    encoded = shlex.quote(clean.replace(" ", "%s"))
+    run_adb(["shell", f"input text {encoded}"], target=target, timeout=25)
+
+
+def hide_keyboard_if_open(target: str) -> bool:
+    res = run_adb(["shell", "dumpsys input_method"], target=target, timeout=10)
+    if "mInputShown=true" in res.stdout:
+        run_adb(["shell", "input", "keyevent", "4"], target=target, timeout=10)
+        return True
+    return False

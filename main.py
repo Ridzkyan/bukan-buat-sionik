@@ -11,8 +11,25 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
-from adb_helper import dump_ui_elements, ensure_connected, scroll_down, scroll_up, take_screenshot, tap
-from ai_solver import format_quota_report, solve_batch_gemini, solve_batch_groq, solve_with_gemini, solve_with_groq
+from adb_helper import (
+    dump_ui_elements,
+    ensure_connected,
+    hide_keyboard_if_open,
+    input_text,
+    scroll_down,
+    scroll_up,
+    take_screenshot,
+    tap,
+)
+from ai_solver import (
+    format_quota_report,
+    solve_batch_gemini,
+    solve_batch_groq,
+    solve_essay_batch_gemini,
+    solve_essay_batch_groq,
+    solve_with_gemini,
+    solve_with_groq,
+)
 
 load_dotenv()
 ADB_TARGET = os.getenv("ADB_TARGET", "100.68.165.30:5555")
@@ -209,6 +226,16 @@ def solve_current_screen(
             cx, cy = target_el["center"]
             tap(ADB_TARGET, cx, cy)
             result["tapped"] = f"[{target_el['index']}] {target_el['label']} @ ({cx}, {cy})"
+        elif result.get("answer"):
+            input_el = next((e for e in elements if e.get("is_input")), None)
+            if input_el:
+                cx, cy = input_el["center"]
+                tap(ADB_TARGET, cx, cy)
+                time.sleep(0.5)
+                input_text(ADB_TARGET, result["answer"])
+                time.sleep(0.4)
+                hide_keyboard_if_open(ADB_TARGET)
+                result["tapped"] = f"Typed essay @ ({cx}, {cy})"
 
     return {"result": result, "elements": elements}
 
@@ -324,8 +351,14 @@ def _parse_question_from_elements(elements: list[dict]) -> dict:
     options: list[dict] = []
     seen_header = False
     has_image_node = False
+    is_essay_header = False
+    input_el = None
 
     for e in elements:
+        if e.get("is_input"):
+            if input_el is None:
+                input_el = e
+            continue
         if e.get("is_image"):
             has_image_node = True
             continue
@@ -348,6 +381,8 @@ def _parse_question_from_elements(elements: list[dict]) -> dict:
 
         if low in {"pilihan ganda", "esai", "essay"}:
             seen_header = True
+            if low in {"esai", "essay"}:
+                is_essay_header = True
             continue
 
         m_opt = _OPTION_RE.match(lbl)
@@ -359,11 +394,14 @@ def _parse_question_from_elements(elements: list[dict]) -> dict:
             q_parts.append(lbl)
 
     full_text = " ".join(q_parts).strip()
+    q_type = "essay" if (is_essay_header or (input_el is not None and not options)) else "mcq"
     return {
         "num": q_num,
         "total": total_q,
+        "type": q_type,
         "text": full_text,
         "options": options,
+        "input_element": input_el,
         "needs_image": has_image_node or len(full_text) < 6,
     }
 
@@ -387,12 +425,14 @@ def _dump_with_retry(prev_num: str | None = None, attempts: int = 4) -> list[dic
 
 
 def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> tuple[dict, list[dict]]:
-    """Baca soal dan auto-scroll ke bawah jika opsi < 5 atau layar terpotong."""
+    """Baca soal dan auto-scroll ke bawah jika opsi < 5 atau kolom esai belum terlihat."""
     parsed = _parse_question_from_elements(elements)
     q_num = parsed["num"]
     total = parsed["total"]
+    q_type = parsed["type"]
     text_parts = [parsed["text"]] if parsed["text"] else []
     options_map: dict[str, str] = {o["letter"]: o["label"] for o in parsed["options"]}
+    has_input = parsed["input_element"] is not None
     needs_image = parsed["needs_image"]
     image_paths: list[str] = []
 
@@ -404,8 +444,12 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
 
     cur_elements = elements
     for s_idx in range(max_scrolls):
-        if len(options_map) >= 5 and text_parts:
+        if q_type == "essay":
+            if has_input and text_parts:
+                break
+        elif len(options_map) >= 5 and text_parts:
             break
+
         prev_fp = _screen_fingerprint(cur_elements)
         scroll_down(ADB_TARGET)
         time.sleep(0.8)
@@ -415,6 +459,10 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
 
         cur_elements = new_elements
         new_parsed = _parse_question_from_elements(cur_elements)
+        if new_parsed["type"] == "essay":
+            q_type = "essay"
+        if new_parsed["input_element"] is not None:
+            has_input = True
         if new_parsed["text"] and new_parsed["text"] not in text_parts:
             text_parts.append(new_parsed["text"])
         for o in new_parsed["options"]:
@@ -432,6 +480,7 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
     merged = {
         "num": q_num,
         "total": total,
+        "type": q_type,
         "text": " ".join(text_parts).strip(),
         "options": ordered_opts,
         "needs_image": needs_image,
@@ -481,6 +530,7 @@ def _is_active_quiz_screen(elements: list[dict]) -> tuple[bool, dict, str]:
 
     has_quiz_controls = (
         len(parsed["options"]) >= 2
+        or parsed.get("input_element") is not None
         or _find_best_tap_element(elements, None, "Lanjut") is not None
         or parsed["needs_image"]
     )
@@ -518,6 +568,24 @@ def _wait_until_quiz_screen(poll_interval: int = 5) -> list[dict]:
         time.sleep(poll_interval)
 
 
+def _scroll_until_found(elements: list[dict], finder, max_scrolls: int = 3) -> tuple[object, list[dict], dict]:
+    parsed = _parse_question_from_elements(elements)
+    found = finder(parsed)
+    tries = 0
+    while not found and tries < max_scrolls:
+        prev_fp = _screen_fingerprint(elements)
+        scroll_down(ADB_TARGET)
+        time.sleep(0.8)
+        new_els = dump_ui_elements(ADB_TARGET)
+        if not new_els or _screen_fingerprint(new_els) == prev_fp:
+            break
+        elements = new_els
+        parsed = _parse_question_from_elements(elements)
+        found = finder(parsed)
+        tries += 1
+    return found, elements, parsed
+
+
 def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
     print(f"=== Mode BATCH SCRAPE & SOLVE aktif (Target HP: {ADB_TARGET}) ===")
     elements = _wait_until_quiz_screen()
@@ -549,7 +617,8 @@ def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
         scraped_nums.add(q_num)
         scraped.append(merged)
         img_tag = " [GAMBAR]" if merged["needs_image"] else ""
-        print(f"  + Soal {q_num}/{merged['total'] or '?'} tersimpan ({len(merged['options'])} opsi){img_tag}")
+        type_tag = "ESAI" if merged["type"] == "essay" else f"{len(merged['options'])} opsi"
+        print(f"  + Soal {q_num}/{merged['total'] or '?'} tersimpan ({type_tag}){img_tag}")
 
         next_btn, elements = _find_next_button_with_scroll(elements)
         if not next_btn or (merged["total"] and q_num == merged["total"]):
@@ -565,20 +634,34 @@ def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
     Path("scraped_quiz.json").write_text(json.dumps(scraped, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Tahap 2: Jawab semua dalam batch (hemat token & request)
-    text_questions = [q for q in scraped if not q["needs_image"] and q["options"]]
-    image_questions = [q for q in scraped if q["needs_image"] or not q["options"]]
+    mcq_questions = [q for q in scraped if q["type"] == "mcq" and not q["needs_image"] and q["options"]]
+    essay_questions = [q for q in scraped if q["type"] == "essay" and not q["needs_image"]]
+    image_questions = [q for q in scraped if q["needs_image"] or (q["type"] == "mcq" and not q["options"])]
     answers: dict[str, str] = {}
 
-    print(f"\n[Tahap 2/3] Mengirim {len(text_questions)} soal teks dalam batch isi {chunk_size} soal (Gemini -> fallback Groq)...")
-    for i in range(0, len(text_questions), chunk_size):
-        chunk = text_questions[i : i + chunk_size]
+    if mcq_questions:
+        print(f"\n[Tahap 2/3] Mengirim {len(mcq_questions)} soal pilihan ganda dalam batch isi {chunk_size} soal (Gemini -> fallback Groq)...")
+    for i in range(0, len(mcq_questions), chunk_size):
+        chunk = mcq_questions[i : i + chunk_size]
         try:
             batch_res = solve_batch_gemini(chunk)
         except Exception as e:
-            print(f"  [Batch Gemini gagal/limit, fallback ke Groq: {e}]")
+            print(f"  [Batch PG Gemini gagal/limit, fallback ke Groq: {e}]")
             batch_res = solve_batch_groq(chunk)
         answers.update(batch_res)
-        print(f"  Batch {i // chunk_size + 1}: {len(batch_res)} jawaban diterima")
+        print(f"  Batch PG {i // chunk_size + 1}: {len(batch_res)} jawaban diterima")
+
+    if essay_questions:
+        print(f"  Mengirim {len(essay_questions)} soal esai dalam batch (Gemini -> fallback Groq)...")
+    for i in range(0, len(essay_questions), 10):
+        chunk = essay_questions[i : i + 10]
+        try:
+            batch_res = solve_essay_batch_gemini(chunk)
+        except Exception as e:
+            print(f"  [Batch Esai Gemini gagal/limit, fallback ke Groq: {e}]")
+            batch_res = solve_essay_batch_groq(chunk)
+        answers.update(batch_res)
+        print(f"  Batch Esai {i // 10 + 1}: {len(batch_res)} jawaban diterima")
 
     if image_questions:
         print(f"  Memproses {len(image_questions)} soal gambar lewat Gemini Vision...")
@@ -586,15 +669,19 @@ def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
         ui_txt = f"Soal {q['num']}: {q['text']}\n" + "\n".join(q["options"])
         try:
             res = solve_with_gemini(ui_txt, q.get("image_paths") or None)
-            m_opt = _OPTION_RE.match(res.get("tap_target") or res.get("answer", ""))
-            if m_opt:
-                answers[q["num"]] = m_opt.group(1).upper()
+            if q["type"] == "essay" or not q["options"]:
+                if res.get("answer"):
+                    answers[q["num"]] = str(res["answer"]).strip()
+            else:
+                m_opt = _OPTION_RE.match(res.get("tap_target") or res.get("answer", ""))
+                if m_opt:
+                    answers[q["num"]] = m_opt.group(1).upper()
         except Exception as e:
             print(f"  [Gagal jawab soal gambar {q['num']}: {e}]")
 
     Path("batch_answers.json").write_text(json.dumps(answers, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Tahap 3: Kembali ke soal awal yang di-scrape dan tap semua jawaban (auto-scroll jika di bawah)
+    # Tahap 3: Kembali ke soal awal yang di-scrape dan isi semua jawaban (PG + Esai)
     first_num = scraped[0]["num"]
     print(f"\n[Tahap 3/3] Kembali ke Soal {first_num} dan mengisi {len(answers)} jawaban...")
     elements = dump_ui_elements(ADB_TARGET)
@@ -615,28 +702,34 @@ def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
     for idx, q in enumerate(scraped):
         parsed = _parse_question_from_elements(elements)
         q_num = parsed["num"]
-        ans_letter = answers.get(q_num)
-        if ans_letter:
-            matched_opt = next((o for o in parsed["options"] if o["letter"] == ans_letter), None)
-            scroll_tries = 0
-            while not matched_opt and scroll_tries < 3:
-                prev_fp = _screen_fingerprint(elements)
-                scroll_down(ADB_TARGET)
-                time.sleep(0.8)
-                new_els = dump_ui_elements(ADB_TARGET)
-                if not new_els or _screen_fingerprint(new_els) == prev_fp:
-                    break
-                elements = new_els
-                parsed = _parse_question_from_elements(elements)
-                matched_opt = next((o for o in parsed["options"] if o["letter"] == ans_letter), None)
-                scroll_tries += 1
-
-            if matched_opt:
-                cx, cy = matched_opt["element"]["center"]
-                tap(ADB_TARGET, cx, cy)
-                print(f"  Soal {q_num}: Tap {ans_letter} @ ({cx}, {cy})")
+        ans_val = answers.get(q_num)
+        if ans_val:
+            if q["type"] == "essay" or parsed["type"] == "essay":
+                input_el, elements, parsed = _scroll_until_found(
+                    elements, lambda p: p.get("input_element")
+                )
+                if input_el:
+                    cx, cy = input_el["center"]
+                    tap(ADB_TARGET, cx, cy)
+                    time.sleep(0.5)
+                    input_text(ADB_TARGET, ans_val)
+                    time.sleep(0.4)
+                    if hide_keyboard_if_open(ADB_TARGET):
+                        time.sleep(0.5)
+                        elements = dump_ui_elements(ADB_TARGET)
+                    print(f"  Soal {q_num} [ESAI]: Ketik jawaban ({len(ans_val)} karakter) @ ({cx}, {cy})")
+                else:
+                    print(f"  Soal {q_num} [ESAI]: Kolom input tidak ditemukan di layar")
             else:
-                print(f"  Soal {q_num}: Opsi {ans_letter} tidak ditemukan di layar")
+                matched_opt, elements, parsed = _scroll_until_found(
+                    elements, lambda p, target=ans_val: next((o for o in p["options"] if o["letter"] == target), None)
+                )
+                if matched_opt:
+                    cx, cy = matched_opt["element"]["center"]
+                    tap(ADB_TARGET, cx, cy)
+                    print(f"  Soal {q_num}: Tap {ans_val} @ ({cx}, {cy})")
+                else:
+                    print(f"  Soal {q_num}: Opsi {ans_val} tidak ditemukan di layar")
         else:
             print(f"  Soal {q_num}: Tidak ada jawaban di batch")
 
