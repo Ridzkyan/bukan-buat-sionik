@@ -454,12 +454,55 @@ def _find_next_button_with_scroll(elements: list[dict]) -> tuple[dict | None, li
     return None, elements
 
 
+def _is_active_quiz_screen(elements: list[dict]) -> tuple[bool, dict, str]:
+    ok, info = _is_screen_worth_solving(elements)
+    if not ok:
+        return False, {}, info
+    parsed = _parse_question_from_elements(elements)
+    if not parsed["num"]:
+        return False, parsed, f"Masih di menu/dashboard ({info})"
+    has_quiz_controls = (
+        len(parsed["options"]) >= 2
+        or _find_best_tap_element(elements, None, "Lanjut") is not None
+        or parsed["needs_image"]
+    )
+    if not has_quiz_controls:
+        return False, parsed, f"Menunggu halaman soal siap ({info})"
+    return True, parsed, info
+
+
+def _wait_until_quiz_screen(poll_interval: int = 5) -> list[dict]:
+    print("Menunggu Anda membuka aplikasi Sionik dan masuk ke halaman soal...")
+    print("(0 token AI & tanpa tap selama masih di luar soal. Tekan Ctrl+C untuk batal.)\n")
+    last_status = ""
+    while True:
+        try:
+            if not ensure_connected(ADB_TARGET):
+                status = "Menunggu koneksi Tailscale/ADB ke HP..."
+                if status != last_status:
+                    print(f"[{time.strftime('%H:%M:%S')}] {status}")
+                    last_status = status
+                time.sleep(poll_interval)
+                continue
+
+            elements = dump_ui_elements(ADB_TARGET)
+            ready, parsed, info = _is_active_quiz_screen(elements)
+            if ready:
+                print(f"[{time.strftime('%H:%M:%S')}] Halaman soal terdeteksi (Soal {parsed['num']}), memulai proses...")
+                time.sleep(1.0)
+                return dump_ui_elements(ADB_TARGET)
+
+            if info != last_status:
+                print(f"[{time.strftime('%H:%M:%S')}] Menunggu: {info}")
+                last_status = info
+        except Exception as e:
+            print(f"[{time.strftime('%H:%M:%S')}] Menunggu ({e})")
+        time.sleep(poll_interval)
+
+
 def run_batch_mode(start_from_one: bool = False, chunk_size: int = 15):
     print(f"=== Mode BATCH SCRAPE & SOLVE aktif (Target HP: {ADB_TARGET}) ===")
-    if not ensure_connected(ADB_TARGET):
-        raise RuntimeError(f"Tidak bisa terhubung ke HP ({ADB_TARGET})")
-
-    elements = dump_ui_elements(ADB_TARGET)
+    elements = _wait_until_quiz_screen()
     if start_from_one:
         btn1 = _find_grid_button(elements, "1")
         if btn1 and 0 < btn1["center"][0] < 1080 and 0 < btn1["center"][1] < 2400:
