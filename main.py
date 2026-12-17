@@ -454,13 +454,31 @@ def _find_next_button_with_scroll(elements: list[dict]) -> tuple[dict | None, li
     return None, elements
 
 
+_REQUIRED_QUIZ_MARKERS = {
+    "soal saat ini",
+    "ditandai ragu",
+    "soal sudah dijawab",
+    "belum dijawab",
+    "waktu pengerjaan",
+}
+
+_QUESTION_TYPE_MARKERS = {"pilihan ganda", "esai", "essay"}
+
+
 def _is_active_quiz_screen(elements: list[dict]) -> tuple[bool, dict, str]:
     ok, info = _is_screen_worth_solving(elements)
     if not ok:
         return False, {}, info
+
+    screen_labels = {" ".join(e["label"].split()).lower() for e in elements if e["label"]}
+    missing = [m for m in sorted(_REQUIRED_QUIZ_MARKERS) if m not in screen_labels]
+    if missing or not (screen_labels & _QUESTION_TYPE_MARKERS):
+        return False, {}, f"Masih di dashboard/luar halaman soal ({info})"
+
     parsed = _parse_question_from_elements(elements)
     if not parsed["num"]:
-        return False, parsed, f"Masih di menu/dashboard ({info})"
+        return False, parsed, f"Menunggu nomor soal muncul ({info})"
+
     has_quiz_controls = (
         len(parsed["options"]) >= 2
         or _find_best_tap_element(elements, None, "Lanjut") is not None
