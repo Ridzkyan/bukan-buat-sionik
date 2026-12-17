@@ -160,11 +160,11 @@ def swipe(target: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 40
 
 
 def scroll_down(target: str) -> None:
-    swipe(target, 540, 1850, 540, 750, 400)
+    swipe(target, 540, 1750, 540, 750, 450)
 
 
 def scroll_up(target: str) -> None:
-    swipe(target, 540, 800, 540, 1850, 400)
+    swipe(target, 540, 750, 540, 1750, 450)
 
 
 def _to_adb_ascii(text: str) -> str:

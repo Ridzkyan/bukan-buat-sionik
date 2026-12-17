@@ -41,6 +41,13 @@ Aturan jawaban esai:
 Kembalikan HANYA JSON valid:
 {"answers": {"1": "jawaban singkat soal 1", "2": "jawaban singkat soal 2"}}"""
 
+FULL_JSON_SYSTEM_PROMPT = """Kamu adalah asisten akademik. Kamu diberi array JSON berisi daftar soal ujian (type "mcq" = pilihan ganda, type "essay" = esai).
+Aturan:
+- Untuk type "mcq", jawab HANYA dengan SATU huruf kapital pilihan yang paling benar ("A", "B", "C", "D", atau "E").
+- Untuk type "essay", jawab ringkas (1-3 kalimat), satu baris tanpa newline, hanya ASCII standar tanpa markdown.
+Kembalikan HANYA JSON valid berbentuk map nomor soal ke jawaban:
+{"answers": {"1": "E", "2": "A", "3": "jawaban esai singkat"}}"""
+
 
 def _record_usage(provider: str, key: str, model: str, tokens: int = 0, headers: dict | None = None) -> None:
     masked = f"{key[:8]}...{key[-4:]}" if len(key) > 12 else key
@@ -303,3 +310,43 @@ def solve_essay_batch_groq(questions: list[dict]) -> dict[str, str]:
 
 def solve_essay_batch_gemini(questions: list[dict]) -> dict[str, str]:
     return _run_batch_gemini(ESSAY_BATCH_SYSTEM_PROMPT, _format_batch_prompt(questions, False), single_letter=False)
+
+
+def solve_full_json_gemini(questions: list[dict]) -> dict[str, str]:
+    """Kirim seluruh array JSON soal langsung dalam 1 request ke Gemini (rotasi 3 key)."""
+    compact = [
+        {
+            "num": q["num"],
+            "type": q.get("type", "mcq"),
+            "text": q["text"],
+            **({"options": q["options"]} if q.get("options") else {}),
+        }
+        for q in questions
+    ]
+    payload = json.dumps(compact, ensure_ascii=False)
+    ordered_keys = _next_ordered_keys("GEMINI_API_KEYS", is_gemini=True)
+    full_prompt = f"{FULL_JSON_SYSTEM_PROMPT}\n\nData soal JSON:\n{payload}"
+
+    last_err = None
+    for idx, key in enumerate(ordered_keys, 1):
+        try:
+            client = genai.Client(api_key=key)
+            resp = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=[full_prompt],
+            )
+            tokens = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0)
+            _record_usage("gemini", key, "gemini-3.5-flash-lite", tokens=tokens)
+            raw_map = _parse_batch_json(resp.text, single_letter=False)
+            type_by_num = {str(q["num"]): q.get("type", "mcq") for q in questions}
+            cleaned: dict[str, str] = {}
+            for num, val in raw_map.items():
+                if type_by_num.get(num, "mcq") == "mcq":
+                    cleaned[num] = val.strip().upper()[:1]
+                else:
+                    cleaned[num] = val
+            return cleaned
+        except Exception as e:
+            last_err = e
+            print(f"[Full JSON Gemini key #{idx} gagal/limit: {e}]")
+    raise RuntimeError(f"Semua Gemini API key gagal untuk full JSON: {last_err}")
