@@ -448,8 +448,22 @@ def _dump_with_retry(prev_num: str | None = None, attempts: int = 4) -> list[dic
     return _dump_nonempty(retries=1)
 
 
+def _scroll_to_bottom(elements: list[dict], max_scrolls: int = 3) -> list[dict]:
+    """Scroll layar ke bawah sampai mentok (fingerprint tidak berubah)."""
+    cur_elements = elements
+    for _ in range(max_scrolls):
+        prev_fp = _screen_fingerprint(cur_elements)
+        scroll_down(ADB_TARGET)
+        time.sleep(0.8)
+        new_els = _dump_nonempty(retries=1)
+        if not new_els or _screen_fingerprint(new_els) == prev_fp:
+            break
+        cur_elements = new_els
+    return cur_elements
+
+
 def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> tuple[dict, list[dict]]:
-    """Baca soal dan auto-scroll ke bawah jika opsi < 5 atau kolom esai belum terlihat."""
+    """Baca soal sambil scroll layar sampai mentok ke bawah agar tidak ada teks/opsi terpotong."""
     parsed = _parse_question_from_elements(elements)
     q_num = parsed["num"]
     total = parsed["total"]
@@ -457,7 +471,6 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
     q_type = parsed["type"]
     text_parts = [parsed["text"]] if parsed["text"] else []
     options_map: dict[str, str] = {o["letter"]: o["label"] for o in parsed["options"]}
-    has_input = parsed["input_element"] is not None
     needs_image = parsed["needs_image"]
     image_paths: list[str] = []
 
@@ -469,15 +482,9 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
 
     cur_elements = elements
     for s_idx in range(max_scrolls):
-        if q_type == "essay":
-            if has_input and text_parts:
-                break
-        elif len(options_map) >= 5 and text_parts:
-            break
-
         prev_fp = _screen_fingerprint(cur_elements)
         scroll_down(ADB_TARGET)
-        time.sleep(0.9)
+        time.sleep(0.8)
         new_elements = _dump_nonempty(retries=1)
         if not new_elements or _screen_fingerprint(new_elements) == prev_fp:
             break
@@ -488,8 +495,6 @@ def _scrape_question_with_scroll(elements: list[dict], max_scrolls: int = 3) -> 
         )
         if new_parsed["type"] == "essay":
             q_type = "essay"
-        if new_parsed["input_element"] is not None:
-            has_input = True
         if new_parsed["text"] and new_parsed["text"] not in text_parts:
             text_parts.append(new_parsed["text"])
         for o in new_parsed["options"]:
@@ -601,21 +606,34 @@ def _wait_until_quiz_screen(poll_interval: int = 5) -> list[dict]:
         time.sleep(poll_interval)
 
 
+def _is_visible_on_screen(el_dict: dict | None) -> bool:
+    if not el_dict:
+        return False
+    node = el_dict.get("element", el_dict) if isinstance(el_dict, dict) else el_dict
+    cy = node.get("center", (0, 0))[1]
+    return 250 <= cy <= 2090
+
+
 def _scroll_until_found(elements: list[dict], finder, max_scrolls: int = 3) -> tuple[object, list[dict], dict]:
-    parsed = _parse_question_from_elements(elements)
+    """Scroll dulu sampai mentok ke bawah sebelum menjawab; jika target tergulir ke atas, scroll naik mencarinya."""
+    elements = _scroll_to_bottom(elements, max_scrolls=max_scrolls)
+    parsed = _parse_question_from_elements(elements, assume_in_body=True)
     found = finder(parsed)
-    tries = 0
-    while not found and tries < max_scrolls:
+    if _is_visible_on_screen(found):
+        return found, elements, parsed
+
+    for _ in range(max_scrolls):
         prev_fp = _screen_fingerprint(elements)
-        scroll_down(ADB_TARGET)
-        time.sleep(0.9)
+        scroll_up(ADB_TARGET)
+        time.sleep(0.8)
         new_els = _dump_nonempty(retries=1)
         if not new_els or _screen_fingerprint(new_els) == prev_fp:
             break
         elements = new_els
         parsed = _parse_question_from_elements(elements, assume_in_body=True)
         found = finder(parsed)
-        tries += 1
+        if _is_visible_on_screen(found):
+            return found, elements, parsed
     return found, elements, parsed
 
 
